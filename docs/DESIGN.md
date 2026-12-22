@@ -235,7 +235,7 @@ Sources/ReclaudeGauge/
 - 从 `event_msg` 的 `token_count` 或 `codex.rate_limits` 事件取 `primary` / `secondary`
 - 忽略 `rate_limits: null`、损坏的尾行和不完整写入
 - 不解析或保存会话正文，不读取令牌，不发网络请求
-- Windows 版本提供 Codex 额度窗口、皮肤、三档尺寸、倒计时、右键菜单、拖动和贴边收球；Reclaude 来源与 macOS 菜单栏功能仍由 macOS 版本提供
+- Windows 版本提供 Codex 额度窗口、状态灯、过期提示、80% 橙色 / 95% 红色阈值、预计用完时间、皮肤、三档尺寸、倒计时、右键菜单、拖动和贴边收球；Reclaude 来源与 macOS 菜单栏功能仍由 macOS 版本提供
 
 PowerShell 脚本和 Swift 解析器都按事件时间选择最近读数，不按文件修改时间猜测额度。没有有效事件时明确显示等待状态，不用本地 token 统计推算服务端额度。
 

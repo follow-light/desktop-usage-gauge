@@ -30,6 +30,10 @@ if ($windowsVersion.Major -lt 10 -or
 if ([string]::IsNullOrWhiteSpace($CodexHome)) {
     $CodexHome = Join-Path $HOME '.codex'
 }
+$CodexHome = [Environment]::ExpandEnvironmentVariables($CodexHome)
+if ($CodexHome.StartsWith('~')) {
+    $CodexHome = Join-Path $HOME ($CodexHome.Substring(1).TrimStart('\', '/'))
+}
 
 $SessionsPath = Join-Path $CodexHome 'sessions'
 
@@ -71,7 +75,14 @@ function Get-EventTime {
 function Get-RateLimitWindows {
     param($RateLimits)
 
-    $windows = New-Object System.Collections.Generic.List[object]
+    # Codex may include other limit groups in the same event. The macOS reader
+    # only consumes the shared Codex group and accepts a missing limit_id for
+    # older clients.
+    if ($null -ne $RateLimits.limit_id -and [string]$RateLimits.limit_id -ne 'codex') {
+        return @()
+    }
+
+    $windows = [System.Collections.Generic.List[object]]::new()
     foreach ($slot in @('primary', 'secondary')) {
         $window = $RateLimits.$slot
         if ($null -eq $window) {
@@ -99,7 +110,10 @@ function Get-RateLimitWindows {
         $reset = $null
         try {
             if ($null -ne $window.resets_at) {
-                $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$window.resets_at).ToLocalTime()
+                $epoch = [double]$window.resets_at
+                if ($epoch -gt 0 -and $epoch -lt 1e11) {
+                    $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$epoch).ToLocalTime()
+                }
             }
         }
         catch {
@@ -114,7 +128,7 @@ function Get-RateLimitWindows {
         })
     }
 
-    return @($windows | Sort-Object Minutes -Unique)
+    return @($windows | Sort-Object Minutes | Group-Object Minutes | ForEach-Object { $_.Group[0] })
 }
 
 function Merge-ResetReading {
@@ -236,6 +250,16 @@ function Get-CodexSnapshot {
     })
     $candidates = if ($reliable.Count -gt 0) { $reliable } else { $readings }
     $latest = @($candidates | Sort-Object At -Descending | Select-Object -First 1)[0]
+    $activeWindows = @($latest.Windows | Where-Object {
+        $null -eq $_.Reset -or $_.Reset -gt [DateTimeOffset]::Now
+    })
+    if ($activeWindows.Count -eq 0) {
+        return [pscustomobject]@{
+            Error = 'Codex window ended. Send a new request and refresh.'
+            Reading = $null
+        }
+    }
+    $latest.Windows = $activeWindows
 
     return [pscustomobject]@{
         Error = $null
@@ -285,6 +309,14 @@ if ($Once) {
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
+$script:GaugeMutex = [System.Threading.Mutex]::new($false, 'Local\CodexGauge')
+$mutexOwned = $false
+try { $mutexOwned = $script:GaugeMutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $mutexOwned = $true }
+if (-not $mutexOwned) {
+    Write-Error 'Codex Gauge is already running.'
+    exit 1
+}
 $script:GaugeSettingsDir = Join-Path $env:APPDATA 'CodexGauge'
 $script:GaugeSettingsPath = Join-Path $script:GaugeSettingsDir 'settings.json'
 $script:GaugeState = @{
@@ -401,6 +433,10 @@ function Read-GaugeSettings {
 function Save-GaugeSettings {
     try {
         New-Item -ItemType Directory -Path $script:GaugeSettingsDir -Force | Out-Null
+        if ($null -ne $form) {
+            $script:GaugeState.X = $form.Left
+            $script:GaugeState.Y = $form.Top
+        }
         [pscustomobject]@{
             Skin = $script:GaugeState.Skin; Size = $script:GaugeState.Size; Dock = $script:GaugeState.Dock;
             X = $script:GaugeState.X; Y = $script:GaugeState.Y
@@ -469,6 +505,20 @@ function Get-PaceDeviation {
     return ($Window.Used / 100.0) - $elapsed
 }
 
+function Get-DryDate {
+    param($Window, [DateTimeOffset]$Now)
+    if ($null -eq $Window -or $null -eq $Window.Reset -or $Window.Used -le 0 -or $Window.Used -ge 100) {
+        return $null
+    }
+    $elapsed = ($Now - $Window.Reset.AddMinutes(-$Window.Minutes)).TotalSeconds
+    if ($elapsed -le 60) { return $null }
+    $rate = ($Window.Used / 100.0) / $elapsed
+    if ($rate -le 0) { return $null }
+    $dry = $Now.AddSeconds((1.0 - ($Window.Used / 100.0)) / $rate)
+    if ($dry -lt $Window.Reset) { return $dry }
+    return $null
+}
+
 function Get-PointOnDial {
     param([double]$CenterX, [double]$CenterY, [double]$Radius, [double]$Turn)
     $angle = ($Turn * 2 * [Math]::PI) - ([Math]::PI / 2)
@@ -479,7 +529,7 @@ function Get-PointOnDial {
 
 function New-RoundedPath {
     param([System.Drawing.RectangleF]$Rect, [float]$Radius)
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
     $diameter = $Radius * 2
     $path.AddArc($Rect.X, $Rect.Y, $diameter, $diameter, 180, 90)
     $path.AddArc($Rect.Right - $diameter, $Rect.Y, $diameter, $diameter, 270, 90)
@@ -491,7 +541,7 @@ function New-RoundedPath {
 
 function Draw-CenteredText {
     param($Graphics, [string]$Text, $Font, $Brush, [float]$X, [float]$Y, [float]$Width, [float]$Height)
-    $format = New-Object System.Drawing.StringFormat
+    $format = [System.Drawing.StringFormat]::new()
     $format.Alignment = [System.Drawing.StringAlignment]::Center
     $format.LineAlignment = [System.Drawing.StringAlignment]::Center
     $Graphics.DrawString($Text, $Font, $Brush, [System.Drawing.RectangleF]::new($X, $Y, $Width, $Height), $format)
@@ -502,10 +552,10 @@ function Draw-Badge {
     param($Graphics, [string]$Text, $Palette, [float]$X, [float]$Y, [float]$Width, [float]$Height)
     $rect = [System.Drawing.RectangleF]::new($X, $Y, $Width, $Height)
     $path = New-RoundedPath $rect 4
-    $pen = New-Object System.Drawing.Pen($Palette.Accent, 2)
+    $pen = [System.Drawing.Pen]::new($Palette.Accent, 2)
     $Graphics.DrawPath($pen, $path)
-    $font = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(8, $Height * 0.54), [System.Drawing.FontStyle]::Bold)
-    $brush = New-Object System.Drawing.SolidBrush($Palette.Accent)
+    $font = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, $Height * 0.54), [System.Drawing.FontStyle]::Bold)
+    $brush = [System.Drawing.SolidBrush]::new($Palette.Accent)
     Draw-CenteredText $Graphics $Text $font $brush $X $Y $Width $Height
     $pen.Dispose(); $path.Dispose(); $font.Dispose(); $brush.Dispose()
 }
@@ -526,7 +576,7 @@ function Draw-ArcBlock {
         (Get-PointOnDial $CenterX $CenterY $inner $end),
         (Get-PointOnDial $CenterX $CenterY $inner (($start + $end) / 2)),
         (Get-PointOnDial $CenterX $CenterY $inner $start))
-    $brush = New-Object System.Drawing.SolidBrush($Color)
+    $brush = [System.Drawing.SolidBrush]::new($Color)
     $Graphics.FillPolygon($brush, $points)
     $brush.Dispose()
 }
@@ -535,12 +585,12 @@ function Draw-QuotaRow {
     param($Graphics, $Window, [float]$Y, [float]$Scale, $Palette, [bool]$Stale)
     if ($null -eq $Window) { return }
     $color = Get-UsageColor $Window.Used $Stale
-    $font = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(8, 8 * $Scale), [System.Drawing.FontStyle]::Bold)
-    $badgeFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(7, 7 * $Scale), [System.Drawing.FontStyle]::Bold)
-    $badgePen = New-Object System.Drawing.Pen($Palette.Accent, [Math]::Max(1, 1 * $Scale))
+    $font = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, 8 * $Scale), [System.Drawing.FontStyle]::Bold)
+    $badgeFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(7, 7 * $Scale), [System.Drawing.FontStyle]::Bold)
+    $badgePen = [System.Drawing.Pen]::new($Palette.Accent, [Math]::Max(1, 1 * $Scale))
     $badge = [System.Drawing.RectangleF]::new(16 * $Scale, $Y, 30 * $Scale, 16 * $Scale)
     $Graphics.DrawRectangle($badgePen, $badge.X, $badge.Y, $badge.Width, $badge.Height)
-    $accentBrush = New-Object System.Drawing.SolidBrush($Palette.Accent)
+    $accentBrush = [System.Drawing.SolidBrush]::new($Palette.Accent)
     Draw-CenteredText $Graphics (Get-WindowTag $Window.Minutes) $badgeFont $accentBrush $badge.X $badge.Y $badge.Width $badge.Height
     $barX = 52 * $Scale; $barW = 112 * $Scale; $barH = 7 * $Scale
     $segments = if ($Window.Minutes -ge 10080) { 7 } elseif ($Window.Minutes -ge 300) { 5 } else { 6 }
@@ -549,26 +599,26 @@ function Draw-QuotaRow {
     for ($i = 0; $i -lt $segments; $i++) {
         $cell = [System.Drawing.RectangleF]::new($barX + $i * ($cellW + 2 * $Scale), $Y + 4 * $Scale, $cellW, $barH)
         $fill = if ($i -lt $usedCells) { $color } else { With-Alpha $Palette.Text 35 }
-        $brush = New-Object System.Drawing.SolidBrush($fill)
+        $brush = [System.Drawing.SolidBrush]::new($fill)
         $Graphics.FillRectangle($brush, $cell)
         $brush.Dispose()
     }
-    $valueBrush = New-Object System.Drawing.SolidBrush($color)
+    $valueBrush = [System.Drawing.SolidBrush]::new($color)
     Draw-CenteredText $Graphics ("{0:N0}%" -f $Window.Used) $font $valueBrush (172 * $Scale) $Y (44 * $Scale) (16 * $Scale)
     $badgePen.Dispose(); $accentBrush.Dispose(); $font.Dispose(); $badgeFont.Dispose(); $valueBrush.Dispose()
 }
 
 function Draw-Ball {
     param($Graphics, [float]$Side, $Palette, $Reading, [bool]$Stale)
-    $graphicsPath = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $graphicsPath = [System.Drawing.Drawing2D.GraphicsPath]::new()
     $graphicsPath.AddEllipse(4, 4, $Side - 8, $Side - 8)
-    $armor = New-Object System.Drawing.Drawing2D.LinearGradientBrush([System.Drawing.RectangleF]::new(0, 0, $Side, $Side), $Palette.ArmorTop, $Palette.ArmorBottom, 90)
+    $armor = [System.Drawing.Drawing2D.LinearGradientBrush]::new([System.Drawing.RectangleF]::new(0, 0, $Side, $Side), $Palette.ArmorTop, $Palette.ArmorBottom, 90)
     $Graphics.FillPath($armor, $graphicsPath)
     $armor.Dispose()
-    $pen = New-Object System.Drawing.Pen($Palette.ArmorEdge, 1.5)
+    $pen = [System.Drawing.Pen]::new($Palette.ArmorEdge, 1.5)
     $Graphics.DrawPath($pen, $graphicsPath)
     $pen.Dispose(); $graphicsPath.Dispose()
-    if ($null -eq $Reading) { return }
+    if ($null -eq $Reading -or @($Reading.Windows).Count -eq 0) { return }
     $primary = @($Reading.Windows | Sort-Object Minutes)[0]
     $color = Get-UsageColor $primary.Used $Stale
     $cx = $Side / 2; $cy = $Side / 2
@@ -577,12 +627,16 @@ function Draw-Ball {
         $ledColor = if ($active) { $color } else { With-Alpha $Palette.Text 30 }
         Draw-ArcBlock $Graphics $cx $cy ($Side * 0.34) 4 $i 20 $ledColor
     }
-    $font = New-Object System.Drawing.Font('Segoe UI', 7, [System.Drawing.FontStyle]::Bold)
-    $big = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
-    $textBrush = New-Object System.Drawing.SolidBrush($Palette.Text)
-    $colorBrush = New-Object System.Drawing.SolidBrush($color)
-    Draw-CenteredText $Graphics 'CODEX' $font $textBrush 0 ($Side * 0.65) $Side ($Side * 0.16)
-    Draw-CenteredText $Graphics ("{0:N0}%" -f $primary.Used) $big $colorBrush 0 ($Side * 0.30) $Side ($Side * 0.25)
+    $font = [System.Drawing.Font]::new('Segoe UI', 5.5, [System.Drawing.FontStyle]::Bold)
+    $big = [System.Drawing.Font]::new('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
+    $textBrush = [System.Drawing.SolidBrush]::new($Palette.Text)
+    $colorBrush = [System.Drawing.SolidBrush]::new($color)
+    Draw-CenteredText $Graphics ("{0:N0}%" -f $primary.Used) $big $colorBrush 0 ($Side * 0.22) $Side ($Side * 0.25)
+    if ($null -ne $primary.Reset) {
+        Draw-CenteredText $Graphics $primary.Reset.ToLocalTime().ToString('HH:mm') $font $textBrush 0 ($Side * 0.49) $Side ($Side * 0.14)
+        Draw-CenteredText $Graphics (Get-Countdown $primary.Reset ([DateTimeOffset]::Now)) $font $colorBrush 0 ($Side * 0.61) $Side ($Side * 0.14)
+    }
+    Draw-CenteredText $Graphics 'CODEX' $font $textBrush 0 ($Side * 0.78) $Side ($Side * 0.12)
     $font.Dispose(); $big.Dispose(); $textBrush.Dispose(); $colorBrush.Dispose()
 }
 
@@ -595,7 +649,12 @@ function Draw-Gauge {
     $Graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
     $Graphics.Clear((Html-Color '#101018'))
     if ($script:GaugeState.Dock -and -not $script:GaugeState.Expanded) {
-        Draw-Ball $Graphics $side $palette $script:GaugeState.Reading $false
+        $ballReading = $script:GaugeState.Reading
+        $ballStale = $false
+        if ($null -ne $ballReading) {
+            $ballStale = (([DateTimeOffset]::Now - $ballReading.At).TotalSeconds -gt 1800)
+        }
+        Draw-Ball $Graphics $side $palette $ballReading $ballStale
         return
     }
 
@@ -608,58 +667,108 @@ function Draw-Gauge {
         [System.Drawing.PointF]::new(48 * $scale, 318 * $scale),
         [System.Drawing.PointF]::new(2 * $scale, 272 * $scale),
         [System.Drawing.PointF]::new(2 * $scale, 48 * $scale))
-    $armorBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush([System.Drawing.RectangleF]::new(0, 0, $side, $side), $palette.ArmorTop, $palette.ArmorBottom, 90)
+    $armorBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new([System.Drawing.RectangleF]::new(0, 0, $side, $side), $palette.ArmorTop, $palette.ArmorBottom, 90)
     $Graphics.FillPolygon($armorBrush, $armor); $armorBrush.Dispose()
-    $armorPen = New-Object System.Drawing.Pen($palette.ArmorEdge, [Math]::Max(1, 2 * $scale))
+    $armorPen = [System.Drawing.Pen]::new($palette.ArmorEdge, [Math]::Max(1, 2 * $scale))
     $Graphics.DrawPolygon($armorPen, $armor); $armorPen.Dispose()
 
+    # The extra plate details keep the WinForms rendering close to the SwiftUI
+    # armour instead of falling back to a generic rounded rectangle.
+    $groovePen = [System.Drawing.Pen]::new((With-Alpha ([System.Drawing.Color]::Black) 90), [Math]::Max(1, 1 * $scale))
+    $edgePen = [System.Drawing.Pen]::new((With-Alpha $palette.ArmorEdge 150), [Math]::Max(1, 1 * $scale))
+    $panelLines = @(
+        @([float](112 * $scale), [float](2 * $scale), [float](112 * $scale), [float](14 * $scale)),
+        @([float](2 * $scale), [float](150 * $scale), [float](14 * $scale), [float](146 * $scale)),
+        @([float](306 * $scale), [float](70 * $scale), [float](318 * $scale), [float](76 * $scale)),
+        @([float](56 * $scale), [float](306 * $scale), [float](52 * $scale), [float](318 * $scale)),
+        @([float](264 * $scale), [float](306 * $scale), [float](268 * $scale), [float](318 * $scale))
+    )
+    foreach ($line in $panelLines) {
+        $Graphics.DrawLine($edgePen, $line[0], $line[1], $line[2], $line[3])
+        $Graphics.DrawLine($groovePen, $line[0] - $scale, $line[1] - $scale, $line[2] - $scale, $line[3] - $scale)
+    }
+    $groovePen.Dispose(); $edgePen.Dispose()
+
+    $trim = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $trim.AddPolygon([System.Drawing.PointF[]]@(
+        [System.Drawing.PointF]::new(226 * $scale, 4 * $scale),
+        [System.Drawing.PointF]::new(310 * $scale, 4 * $scale),
+        [System.Drawing.PointF]::new(298 * $scale, 15 * $scale),
+        [System.Drawing.PointF]::new(214 * $scale, 15 * $scale)))
+    $trimBrush = [System.Drawing.SolidBrush]::new($palette.Trim)
+    $Graphics.FillPath($trimBrush, $trim)
+    $trimBrush.Dispose(); $trim.Dispose()
+
+    $flankRect = [System.Drawing.RectangleF]::new(3 * $scale, 92 * $scale, 12 * $scale, 116 * $scale)
+    $flankBrush = [System.Drawing.SolidBrush]::new($palette.Flank)
+    $Graphics.FillRectangle($flankBrush, $flankRect)
+    $flankBrush.Dispose()
+
+    $boltBrush = [System.Drawing.SolidBrush]::new((With-Alpha $palette.ArmorEdge 210))
+    $boltPen = [System.Drawing.Pen]::new((With-Alpha ([System.Drawing.Color]::Black) 100), [Math]::Max(1, 1 * $scale))
+    foreach ($bolt in @(
+        @([float](12 * $scale), [float](104 * $scale)), @([float](308 * $scale), [float](104 * $scale)),
+        @([float](12 * $scale), [float](264 * $scale)), @([float](308 * $scale), [float](264 * $scale)),
+        @([float](54 * $scale), [float](308 * $scale)), @([float](268 * $scale), [float](12 * $scale))
+    )) {
+        $Graphics.FillEllipse($boltBrush, $bolt[0] - 4 * $scale, $bolt[1] - 4 * $scale, 8 * $scale, 8 * $scale)
+        $Graphics.DrawEllipse($boltPen, $bolt[0] - 4 * $scale, $bolt[1] - 4 * $scale, 8 * $scale, 8 * $scale)
+        $Graphics.DrawLine($boltPen, $bolt[0] - 2 * $scale, $bolt[1] + $scale, $bolt[0] + 2 * $scale, $bolt[1] - $scale)
+    }
+    $boltBrush.Dispose(); $boltPen.Dispose()
+
     $displayRect = [System.Drawing.RectangleF]::new(22 * $scale, 30 * $scale, 276 * $scale, 260 * $scale)
-    $displayBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($displayRect, $palette.DisplayTop, $palette.DisplayBottom, 90)
+    $displayBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new($displayRect, $palette.DisplayTop, $palette.DisplayBottom, 90)
     $Graphics.FillRectangle($displayBrush, $displayRect); $displayBrush.Dispose()
-    $displayPen = New-Object System.Drawing.Pen((With-Alpha $palette.ArmorEdge 100), [Math]::Max(1, 2 * $scale))
+    $displayPen = [System.Drawing.Pen]::new((With-Alpha $palette.ArmorEdge 100), [Math]::Max(1, 2 * $scale))
     $Graphics.DrawRectangle($displayPen, $displayRect.X, $displayRect.Y, $displayRect.Width, $displayRect.Height); $displayPen.Dispose()
-    $linePen = New-Object System.Drawing.Pen((With-Alpha $palette.Text 12), 1)
+    $linePen = [System.Drawing.Pen]::new((With-Alpha $palette.Text 12), 1)
     for ($y = $displayRect.Y + 6; $y -lt $displayRect.Bottom; $y += 4 * $scale) {
         $Graphics.DrawLine($linePen, $displayRect.X, $y, $displayRect.Right, $y)
     }
     $linePen.Dispose()
 
-    $topFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(8, 10 * $scale), [System.Drawing.FontStyle]::Bold)
-    $topBrush = New-Object System.Drawing.SolidBrush($palette.Accent)
+    $topFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, 10 * $scale), [System.Drawing.FontStyle]::Bold)
+    $topBrush = [System.Drawing.SolidBrush]::new($palette.Accent)
     $topRect = New-RoundedPath ([System.Drawing.RectangleF]::new(82 * $scale, 5 * $scale, 116 * $scale, 22 * $scale)) 4
-    $ventBrush = New-Object System.Drawing.SolidBrush($palette.Vent)
+    $ventBrush = [System.Drawing.SolidBrush]::new($palette.Vent)
     $Graphics.FillPath($ventBrush, $topRect); $ventBrush.Dispose()
-    Draw-CenteredText $Graphics 'CODEX  ↔' $topFont $topBrush (82 * $scale) (5 * $scale) (116 * $scale) (22 * $scale)
+    Draw-CenteredText $Graphics 'CODEX' $topFont $topBrush (82 * $scale) (5 * $scale) (116 * $scale) (22 * $scale)
     $topRect.Dispose(); $topFont.Dispose(); $topBrush.Dispose()
 
-    $led = New-Object System.Drawing.SolidBrush((Html-Color '#51FF9B'))
-    $Graphics.FillEllipse($led, 244 * $scale, 10 * $scale, 9 * $scale, 9 * $scale); $led.Dispose()
-    $statusFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(7, 8 * $scale), [System.Drawing.FontStyle]::Bold)
-    $statusBrush = New-Object System.Drawing.SolidBrush((With-Alpha $palette.Text 160))
-    Draw-CenteredText $Graphics 'LOCAL CODEX' $statusFont $statusBrush (205 * $scale) (29 * $scale) (87 * $scale) (14 * $scale)
-    $statusFont.Dispose(); $statusBrush.Dispose()
-
     $reading = $script:GaugeState.Reading
+    $readingStale = $false
+    if ($null -ne $reading) {
+        $readingStale = (([DateTimeOffset]::Now - $reading.At).TotalSeconds -gt 1800)
+    }
+    $ledColor = if ($null -ne $reading -and -not $readingStale) { Html-Color '#51FF9B' } else { With-Alpha $palette.Text 45 }
+    $led = [System.Drawing.SolidBrush]::new($ledColor)
+    $Graphics.FillEllipse($led, 72 * $scale, 10 * $scale, 9 * $scale, 9 * $scale); $led.Dispose()
+
     if ($null -eq $reading) {
-        $font = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(13, 17 * $scale), [System.Drawing.FontStyle]::Bold)
-        $brush = New-Object System.Drawing.SolidBrush($palette.Text)
+        $font = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(13, 17 * $scale), [System.Drawing.FontStyle]::Bold)
+        $brush = [System.Drawing.SolidBrush]::new($palette.Text)
         Draw-CenteredText $Graphics '等待用量' $font $brush 0 (120 * $scale) $side (42 * $scale)
         $font.Dispose(); $brush.Dispose()
-        $errFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(7, 8 * $scale))
-        $errBrush = New-Object System.Drawing.SolidBrush((With-Alpha $palette.Text 160))
+        $errFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(7, 8 * $scale))
+        $errBrush = [System.Drawing.SolidBrush]::new((With-Alpha $palette.Text 160))
         Draw-CenteredText $Graphics $script:GaugeState.Error $errFont $errBrush (30 * $scale) (166 * $scale) (260 * $scale) (42 * $scale)
         $errFont.Dispose(); $errBrush.Dispose()
         return
     }
 
     $ordered = @($reading.Windows | Sort-Object Minutes)
+    if ($ordered.Count -eq 0) {
+        $script:GaugeState.Error = 'Codex 额度窗口为空，请重新刷新。'
+        return
+    }
     $primary = $ordered[0]
     $secondary = if ($ordered.Count -gt 1) { $ordered[1] } else { $null }
-    $stale = (([DateTimeOffset]::Now - $reading.At).TotalSeconds -gt 1800)
+    $stale = $readingStale
     $usageColor = Get-UsageColor $primary.Used $stale
     $cx = 160 * $scale; $cy = if ($null -eq $secondary) { 150 * $scale } else { 132 * $scale }
-    $tickPen = New-Object System.Drawing.Pen((With-Alpha $palette.Tick 150), [Math]::Max(1, 1.5 * $scale))
-    $redPen = New-Object System.Drawing.Pen((Html-Color '#FF5757'), [Math]::Max(1, 2 * $scale))
+    $tickPen = [System.Drawing.Pen]::new((With-Alpha $palette.Tick 150), [Math]::Max(1, 1.5 * $scale))
+    $redPen = [System.Drawing.Pen]::new((Html-Color '#FF5757'), [Math]::Max(1, 2 * $scale))
     for ($i = 0; $i -le 40; $i++) {
         $turn = $i / 40.0
         $from = Get-PointOnDial $cx $cy (112 * $scale) (0.625 + 0.75 * $turn)
@@ -677,20 +786,20 @@ function Draw-Gauge {
 
     if ($null -ne $primary.Reset) {
         $resetTurn = Clamp-Double (([DateTimeOffset]::Now - $primary.Reset.AddMinutes(-$primary.Minutes)).TotalSeconds / ($primary.Minutes * 60.0)) 0 1
-        $needlePen = New-Object System.Drawing.Pen($palette.Text, [Math]::Max(1, 2 * $scale))
+        $needlePen = [System.Drawing.Pen]::new($palette.Text, [Math]::Max(1, 2 * $scale))
         $needle = Get-PointOnDial $cx $cy (106 * $scale) (0.625 + 0.75 * $resetTurn)
         $Graphics.DrawLine($needlePen, $cx, $cy, $needle.X, $needle.Y); $needlePen.Dispose()
-        $bugBrush = New-Object System.Drawing.SolidBrush($palette.Text)
+        $bugBrush = [System.Drawing.SolidBrush]::new($palette.Text)
         $bug = Get-PointOnDial $cx $cy (112 * $scale) (0.625 + 0.75 * $resetTurn)
         $Graphics.FillEllipse($bugBrush, $bug.X - 5 * $scale, $bug.Y - 5 * $scale, 10 * $scale, 10 * $scale); $bugBrush.Dispose()
     }
 
     Draw-Badge $Graphics (Get-WindowTag $primary.Minutes) $palette (102 * $scale) (82 * $scale) (42 * $scale) (28 * $scale)
-    $fontSmall = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(9, 12 * $scale), [System.Drawing.FontStyle]::Bold)
-    $fontPercent = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(23, 37 * $scale), [System.Drawing.FontStyle]::Bold)
-    $fontBody = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(10, 16 * $scale), [System.Drawing.FontStyle]::Bold)
-    $textBrush = New-Object System.Drawing.SolidBrush($palette.Text)
-    $usageBrush = New-Object System.Drawing.SolidBrush($usageColor)
+    $fontSmall = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(9, 12 * $scale), [System.Drawing.FontStyle]::Bold)
+    $fontPercent = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(23, 37 * $scale), [System.Drawing.FontStyle]::Bold)
+    $fontBody = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(10, 16 * $scale), [System.Drawing.FontStyle]::Bold)
+    $textBrush = [System.Drawing.SolidBrush]::new($palette.Text)
+    $usageBrush = [System.Drawing.SolidBrush]::new($usageColor)
     Draw-CenteredText $Graphics '已用' $fontSmall $textBrush (150 * $scale) (85 * $scale) (48 * $scale) (22 * $scale)
     Draw-CenteredText $Graphics ("{0:N0}%" -f $primary.Used) $fontPercent $usageBrush 0 (108 * $scale) $side (55 * $scale)
     Draw-CenteredText $Graphics ("剩余 {0:N0}%" -f (100 - [Math]::Round($primary.Used))) $fontBody $textBrush (78 * $scale) (166 * $scale) (115 * $scale) (28 * $scale)
@@ -699,20 +808,30 @@ function Draw-Gauge {
         $pace = [int][Math]::Round($deviation * 100)
         $paceText = if ($pace -gt 3) { "+$pace" } elseif ($pace -lt -10) { "−$(-$pace)" } else { '✓' }
         $paceColor = if ($pace -gt 3) { $palette.Over } elseif ($pace -lt -10) { $palette.Roomy } else { Html-Color '#35E878' }
-        $paceFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(8, 11 * $scale), [System.Drawing.FontStyle]::Bold)
-        $paceBrush = New-Object System.Drawing.SolidBrush($paceColor)
+        $paceFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, 11 * $scale), [System.Drawing.FontStyle]::Bold)
+        $paceBrush = [System.Drawing.SolidBrush]::new($paceColor)
         $pacePath = New-RoundedPath ([System.Drawing.RectangleF]::new(198 * $scale, 170 * $scale, 40 * $scale, 23 * $scale)) (4 * $scale)
         $Graphics.FillPath($paceBrush, $pacePath)
-        $paceTextBrush = New-Object System.Drawing.SolidBrush((Html-Color '#17171E'))
+        $paceTextBrush = [System.Drawing.SolidBrush]::new((Html-Color '#17171E'))
         Draw-CenteredText $Graphics $paceText $paceFont $paceTextBrush (198 * $scale) (170 * $scale) (40 * $scale) (23 * $scale)
         $paceBrush.Dispose(); $paceTextBrush.Dispose(); $pacePath.Dispose(); $paceFont.Dispose()
     }
+    $dryDate = if ($null -ne $deviation -and $deviation -gt 0.03) {
+        Get-DryDate $primary ([DateTimeOffset]::Now)
+    } else { $null }
+    if ($null -ne $dryDate) {
+        $dryFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, 9 * $scale), [System.Drawing.FontStyle]::Bold)
+        $dryBrush = [System.Drawing.SolidBrush]::new($palette.Over)
+        Draw-CenteredText $Graphics ("≈$($dryDate.ToLocalTime().ToString('HH:mm')) 用完") $dryFont $dryBrush (88 * $scale) (194 * $scale) (144 * $scale) (16 * $scale)
+        $dryFont.Dispose(); $dryBrush.Dispose()
+    }
     if ($null -ne $primary.Reset) {
-        $resetFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(9, 12 * $scale), [System.Drawing.FontStyle]::Bold)
-        $countFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(10, 15 * $scale), [System.Drawing.FontStyle]::Bold)
-        Draw-CenteredText $Graphics ("↻  $(Get-ResetLabel $primary.Reset ([DateTimeOffset]::Now))") $resetFont $textBrush (38 * $scale) (205 * $scale) (244 * $scale) (24 * $scale)
-        $countBrush = New-Object System.Drawing.SolidBrush($palette.Accent)
-        Draw-CenteredText $Graphics (Get-Countdown $primary.Reset ([DateTimeOffset]::Now)) $countFont $countBrush 0 (230 * $scale) $side (24 * $scale)
+        $resetY = if ($null -ne $dryDate) { 211 } else { 205 }
+        $resetFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(9, 12 * $scale), [System.Drawing.FontStyle]::Bold)
+        $countFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(10, 15 * $scale), [System.Drawing.FontStyle]::Bold)
+        Draw-CenteredText $Graphics ("↻  $(Get-ResetLabel $primary.Reset ([DateTimeOffset]::Now))") $resetFont $textBrush (38 * $scale) ($resetY * $scale) (244 * $scale) (24 * $scale)
+        $countBrush = [System.Drawing.SolidBrush]::new($palette.Accent)
+        Draw-CenteredText $Graphics (Get-Countdown $primary.Reset ([DateTimeOffset]::Now)) $countFont $countBrush 0 (($resetY + 25) * $scale) $side (24 * $scale)
         $countBrush.Dispose()
         $resetFont.Dispose(); $countFont.Dispose()
     }
@@ -721,34 +840,38 @@ function Draw-Gauge {
     if ($null -ne $secondary) {
         Draw-QuotaRow $Graphics $secondary (274 * $scale) $scale $palette $stale
     }
-    $stripePen = New-Object System.Drawing.Pen($palette.Stripe, [Math]::Max(2, 5 * $scale))
+    $stripeBase = [System.Drawing.SolidBrush]::new((With-Alpha $palette.Stripe 220))
+    $Graphics.FillRectangle($stripeBase, 88 * $scale, 303 * $scale, 126 * $scale, 8 * $scale)
+    $stripeBase.Dispose()
+    $stripePen = [System.Drawing.Pen]::new($palette.Stripe, [Math]::Max(2, 5 * $scale))
     for ($i = 0; $i -lt 9; $i++) {
         $x = (88 + $i * 14) * $scale
         $Graphics.DrawLine($stripePen, $x, 305 * $scale, $x + 8 * $scale, 297 * $scale)
     }
     $stripePen.Dispose()
     if ($stale) {
-        $overlay = New-Object System.Drawing.SolidBrush((With-Alpha ([System.Drawing.Color]::Black) 105))
+        $overlay = [System.Drawing.SolidBrush]::new((With-Alpha ([System.Drawing.Color]::Black) 105))
         $Graphics.FillRectangle($overlay, 0, 0, $side, $side); $overlay.Dispose()
-        $staleFont = New-Object System.Drawing.Font('Segoe UI', [Math]::Max(8, 11 * $scale), [System.Drawing.FontStyle]::Bold)
-        $staleBrush = New-Object System.Drawing.SolidBrush($palette.Text)
+        $staleFont = [System.Drawing.Font]::new('Segoe UI', [Math]::Max(8, 11 * $scale), [System.Drawing.FontStyle]::Bold)
+        $staleBrush = [System.Drawing.SolidBrush]::new($palette.Text)
         Draw-CenteredText $Graphics '数据已过期' $staleFont $staleBrush 0 (130 * $scale) $side (28 * $scale)
         $staleFont.Dispose(); $staleBrush.Dispose()
     }
 }
 
 Read-GaugeSettings
-$form = New-Object System.Windows.Forms.Form
+$form = [System.Windows.Forms.Form]::new()
 $form.Text = 'Codex Gauge'
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.TopMost = $true
 $form.ShowInTaskbar = $false
 $form.BackColor = (Html-Color '#101018')
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
 $form.MinimizeBox = $false
 $form.MaximizeBox = $false
 
-$canvas = New-Object System.Windows.Forms.Panel
+$canvas = [System.Windows.Forms.Panel]::new()
 $canvas.Dock = [System.Windows.Forms.DockStyle]::Fill
 $canvas.BackColor = (Html-Color '#101018')
 $canvas.ContextMenuStrip = $null
@@ -766,14 +889,14 @@ function Get-SizePixels {
 
 function Update-WindowRegion {
     if ($script:GaugeState.Dock -and -not $script:GaugeState.Expanded) {
-        $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
         $path.AddEllipse(2, 2, $form.ClientSize.Width - 4, $form.ClientSize.Height - 4)
-        $form.Region = New-Object System.Drawing.Region($path)
+        $form.Region = [System.Drawing.Region]::new($path)
         $path.Dispose()
         return
     }
     $s = [Math]::Min($form.ClientSize.Width, $form.ClientSize.Height)
-    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
     $path.AddPolygon([System.Drawing.PointF[]]@(
         [System.Drawing.PointF]::new(48 * $s / 320, 2 * $s / 320),
         [System.Drawing.PointF]::new(272 * $s / 320, 2 * $s / 320),
@@ -783,7 +906,7 @@ function Update-WindowRegion {
         [System.Drawing.PointF]::new(48 * $s / 320, 318 * $s / 320),
         [System.Drawing.PointF]::new(2 * $s / 320, 272 * $s / 320),
         [System.Drawing.PointF]::new(2 * $s / 320, 48 * $s / 320)))
-    $form.Region = New-Object System.Drawing.Region($path)
+    $form.Region = [System.Drawing.Region]::new($path)
     $path.Dispose()
 }
 
@@ -791,9 +914,9 @@ function Apply-WindowSize {
     if ($script:GaugeState.Dock -and -not $script:GaugeState.Expanded) { return }
     $old = $form.ClientSize
     $size = Get-SizePixels
-    $form.ClientSize = New-Object System.Drawing.Size($size, $size)
+    $form.ClientSize = [System.Drawing.Size]::new($size, $size)
     if ($old.Width -gt 0) {
-        $form.Location = New-Object System.Drawing.Point(($form.Location.X - ($size - $old.Width) / 2), ($form.Location.Y - ($size - $old.Height) / 2))
+        $form.Location = [System.Drawing.Point]::new(($form.Location.X - ($size - $old.Width) / 2), ($form.Location.Y - ($size - $old.Height) / 2))
     }
     Update-WindowRegion
     $canvas.Invalidate()
@@ -804,10 +927,10 @@ function Collapse-ToEdge {
     $work = [System.Windows.Forms.Screen]::FromControl($form).WorkingArea
     $script:GaugeState.Dock = $Edge
     $script:GaugeState.Expanded = $false
-    $form.ClientSize = New-Object System.Drawing.Size(70, 70)
+    $form.ClientSize = [System.Drawing.Size]::new(70, 70)
     $x = if ($Edge -eq 'left') { $work.Left + 2 } else { $work.Right - 72 }
     $y = [Math]::Min([Math]::Max($form.Location.Y, $work.Top + 2), $work.Bottom - 72)
-    $form.Location = New-Object System.Drawing.Point($x, $y)
+    $form.Location = [System.Drawing.Point]::new($x, $y)
     Update-WindowRegion; Save-GaugeSettings; $canvas.Invalidate()
 }
 
@@ -818,8 +941,8 @@ function Expand-FromEdge {
     $script:GaugeState.Expanded = $true
     $size = Get-SizePixels
     $x = if ($edge -eq 'left') { $work.Left + 2 } else { $work.Right - $size - 2 }
-    $form.ClientSize = New-Object System.Drawing.Size($size, $size)
-    $form.Location = New-Object System.Drawing.Point($x, [Math]::Min([Math]::Max($form.Location.Y, $work.Top + 2), $work.Bottom - $size - 2))
+    $form.ClientSize = [System.Drawing.Size]::new($size, $size)
+    $form.Location = [System.Drawing.Point]::new($x, [Math]::Min([Math]::Max($form.Location.Y, $work.Top + 2), $work.Bottom - $size - 2))
     Update-WindowRegion; $canvas.Invalidate()
 }
 
@@ -832,38 +955,38 @@ function Refresh-Gauge {
 
 function Add-MenuItem {
     param($Menu, [string]$Title, [string]$Tag, [scriptblock]$Action)
-    $item = New-Object System.Windows.Forms.ToolStripMenuItem($Title)
+    $item = [System.Windows.Forms.ToolStripMenuItem]::new($Title)
     $item.Tag = $Tag
     $item.Add_Click($Action)
     [void]$Menu.DropDownItems.Add($item)
     return $item
 }
 
-$context = New-Object System.Windows.Forms.ContextMenuStrip
-$sourceItem = New-Object System.Windows.Forms.ToolStripMenuItem('用量来源：Codex')
+$context = [System.Windows.Forms.ContextMenuStrip]::new()
+$sourceItem = [System.Windows.Forms.ToolStripMenuItem]::new('用量来源：Codex')
 $sourceItem.Enabled = $false
 [void]$context.Items.Add($sourceItem)
-[void]$context.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$sizeMenu = New-Object System.Windows.Forms.ToolStripMenuItem('仪表大小')
+[void]$context.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+$sizeMenu = [System.Windows.Forms.ToolStripMenuItem]::new('仪表大小')
 [void]$context.Items.Add($sizeMenu)
 foreach ($sizeName in @('small', 'medium', 'large')) {
     $sizeLabel = @{ small = '小'; medium = '中'; large = '大' }[$sizeName]
     Add-MenuItem $sizeMenu $sizeLabel $sizeName { param($sender, $event); $script:GaugeState.Size = [string]$sender.Tag; Save-GaugeSettings; Apply-WindowSize } | Out-Null
 }
-$skinMenu = New-Object System.Windows.Forms.ToolStripMenuItem('皮肤')
+$skinMenu = [System.Windows.Forms.ToolStripMenuItem]::new('皮肤')
 [void]$context.Items.Add($skinMenu)
 foreach ($skinName in @('mecha', 'eva', 'bujin', 'huolin', 'sakura', 'lavender', 'mint')) {
     $skinLabels = @{ mecha = '白色机甲'; eva = 'EVA 紫绿'; bujin = '漆黑武士'; huolin = '火麟飞 赤金'; sakura = '樱花粉'; lavender = '薰衣草紫'; mint = '薄荷青' }
     Add-MenuItem $skinMenu $skinLabels[$skinName] $skinName { param($sender, $event); $script:GaugeState.Skin = [string]$sender.Tag; Save-GaugeSettings; $canvas.Invalidate() } | Out-Null
 }
-$refreshItem = New-Object System.Windows.Forms.ToolStripMenuItem('立即刷新')
+$refreshItem = [System.Windows.Forms.ToolStripMenuItem]::new('立即刷新')
 $refreshItem.Add_Click({ Refresh-Gauge })
 [void]$context.Items.Add($refreshItem)
-$openItem = New-Object System.Windows.Forms.ToolStripMenuItem('打开 Codex 数据目录')
+$openItem = [System.Windows.Forms.ToolStripMenuItem]::new('打开 Codex 数据目录')
 $openItem.Add_Click({ if (Test-Path -LiteralPath $SessionsPath) { Start-Process explorer.exe -ArgumentList @($SessionsPath) } })
 [void]$context.Items.Add($openItem)
-[void]$context.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-$exitItem = New-Object System.Windows.Forms.ToolStripMenuItem('退出')
+[void]$context.Items.Add([System.Windows.Forms.ToolStripSeparator]::new())
+$exitItem = [System.Windows.Forms.ToolStripMenuItem]::new('退出')
 $exitItem.Add_Click({ $form.Close() })
 [void]$context.Items.Add($exitItem)
 $canvas.ContextMenuStrip = $context
@@ -880,7 +1003,7 @@ $canvas.Add_MouseDown({ param($sender, $event)
 $canvas.Add_MouseMove({ param($sender, $event)
     if ($drag.Active) {
         $cursor = [System.Windows.Forms.Cursor]::Position
-        $form.Location = New-Object System.Drawing.Point(($cursor.X - $drag.OffsetX), ($cursor.Y - $drag.OffsetY))
+        $form.Location = [System.Drawing.Point]::new(($cursor.X - $drag.OffsetX), ($cursor.Y - $drag.OffsetY))
     }
 })
 $canvas.Add_MouseUp({ param($sender, $event)
@@ -894,7 +1017,7 @@ $canvas.Add_MouseUp({ param($sender, $event)
 })
 $canvas.Add_MouseEnter({ Expand-FromEdge })
 
-$hoverTimer = New-Object System.Windows.Forms.Timer
+$hoverTimer = [System.Windows.Forms.Timer]::new()
 $hoverTimer.Interval = 250
 $hoverTimer.Add_Tick({
     if ($script:GaugeState.Dock -and $script:GaugeState.Expanded -and -not $drag.Active) {
@@ -902,18 +1025,29 @@ $hoverTimer.Add_Tick({
     }
 })
 
-$timer = New-Object System.Windows.Forms.Timer
+$timer = [System.Windows.Forms.Timer]::new()
 $timer.Interval = [Math]::Max(1, $RefreshSeconds) * 1000
 $timer.Add_Tick({ Refresh-Gauge })
-$form.Add_FormClosed({ $timer.Stop(); $hoverTimer.Stop(); Save-GaugeSettings })
+$form.Add_FormClosed({
+    $timer.Stop()
+    $hoverTimer.Stop()
+    Save-GaugeSettings
+    if ($null -ne $script:GaugeMutex) {
+        try { $script:GaugeMutex.ReleaseMutex() } catch { }
+        $script:GaugeMutex.Dispose()
+        $script:GaugeMutex = $null
+    }
+})
 
 $initialSize = Get-SizePixels
-$form.ClientSize = New-Object System.Drawing.Size($initialSize, $initialSize)
+$form.ClientSize = [System.Drawing.Size]::new($initialSize, $initialSize)
 $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-if ($script:GaugeState.X -is [int] -and $script:GaugeState.Y -is [int]) {
-    $form.Location = New-Object System.Drawing.Point($script:GaugeState.X, $script:GaugeState.Y)
+if ($null -ne $script:GaugeState.X -and $null -ne $script:GaugeState.Y -and
+    -not [string]::IsNullOrWhiteSpace([string]$script:GaugeState.X) -and
+    -not [string]::IsNullOrWhiteSpace([string]$script:GaugeState.Y)) {
+    $form.Location = [System.Drawing.Point]::new([int]$script:GaugeState.X, [int]$script:GaugeState.Y)
 } else {
-    $form.Location = New-Object System.Drawing.Point(($workArea.Right - $initialSize - 28), ($workArea.Top + 28))
+    $form.Location = [System.Drawing.Point]::new(($workArea.Right - $initialSize - 28), ($workArea.Top + 28))
 }
 if ($script:GaugeState.Dock -notin @('left', 'right')) { $script:GaugeState.Dock = '' }
 if ($script:GaugeState.Dock) { Collapse-ToEdge $script:GaugeState.Dock } else { Update-WindowRegion }
