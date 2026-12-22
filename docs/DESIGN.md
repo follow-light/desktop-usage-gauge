@@ -229,13 +229,13 @@ Sources/ReclaudeGauge/
 
 ### 8.1 Windows Codex 版本
 
-官方 Codex 在 Windows 上运行时仍把会话记录放在 `%USERPROFILE%\.codex\sessions`（也可以用 `CODEX_HOME` 改目录）。Windows 版本最低支持 Windows 10 1809（build 17763），包括 Windows 11。SwiftUI 和 AppKit 没有 Windows 实现，因此 macOS 主程序不在 Windows 上编译。仓库额外提供 `windows/CodexGauge.ps1`，使用 Windows 自带的 WinForms 显示两个额度条，读取逻辑与 `RecodexSource` 保持一致：
+官方 Codex 在 Windows 上运行时仍把会话记录放在 `%USERPROFILE%\.codex\sessions`（也可以用 `CODEX_HOME` 改目录）。Windows 版本最低支持 Windows 10 1809（build 17763），包括 Windows 11。SwiftUI 和 AppKit 没有 Windows 实现，因此 macOS 主程序不在 Windows 上编译。仓库额外提供 `windows/CodexGauge.ps1`，使用 Windows 自带的 WinForms 重画与 macOS Codex 仪表一致的机甲表盘，读取逻辑与 `RecodexSource` 保持一致：
 
 - 不限制 `model_provider` 的值，兼容官方 Codex、第三方中转和自定义 provider
 - 从 `event_msg` 的 `token_count` 或 `codex.rate_limits` 事件取 `primary` / `secondary`
 - 忽略 `rate_limits: null`、损坏的尾行和不完整写入
 - 不解析或保存会话正文，不读取令牌，不发网络请求
-- Windows 版本只做 Codex 额度窗口，不包含 Reclaude、皮肤、贴边收球或 macOS 菜单栏功能
+- Windows 版本提供 Codex 额度窗口、皮肤、三档尺寸、倒计时、右键菜单、拖动和贴边收球；Reclaude 来源与 macOS 菜单栏功能仍由 macOS 版本提供
 
 PowerShell 脚本和 Swift 解析器都按事件时间选择最近读数，不按文件修改时间猜测额度。没有有效事件时明确显示等待状态，不用本地 token 统计推算服务端额度。
 

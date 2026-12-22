@@ -7,7 +7,7 @@ Reclaude Gauge 是一个本地用量仪表。它可以读取 Codex 的额度事�
 | 系统 | 可读取的数据 | 入口 | 功能范围 |
 | --- | --- | --- | --- |
 | macOS 14+，Apple Silicon | Codex、Reclaude | `scripts/install.sh` | 完整机甲仪表、菜单栏、皮肤、贴边收球 |
-| Windows 10 1809（build 17763）及以上 | Codex | `windows/CodexGauge.ps1` | 额度窗口和重置时间 |
+| Windows 10 1809（build 17763）及以上 | Codex | `windows/CodexGauge.ps1` | 与 macOS Codex 仪表一致的机甲表盘、皮肤、尺寸、倒计时和贴边收球 |
 
 Windows 版本支持 Windows 10 和 Windows 11。更低版本不在支持范围内。OpenAI 的 [Windows 应用系统要求](https://help.openai.com/en/articles/9982051-using-the-chatgpt-windows-app) 也以 Windows 10 build 17763 为最低版本。Codex 的 Windows 支持见 [OpenAI Codex 文档](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)。
 
@@ -43,7 +43,7 @@ $env:CODEX_HOME = 'D:\CodexHome'
 .\windows\CodexGauge.ps1
 ```
 
-如果显示 `No Codex rate-limit event yet`，请先在 Codex 中发送请求，再重新运行脚本。Windows 版本只显示 Codex 额度，不包含 Reclaude、皮肤、贴边收球和 macOS 菜单栏功能。
+如果显示 `No Codex rate-limit event yet`，请先在 Codex 中发送请求，再重新运行脚本。Windows 版本的来源是 Codex，右键仪表可以切换皮肤、尺寸、立即刷新和打开数据目录，拖到屏幕边缘可以收成小球。Reclaude 来源和 macOS 菜单栏集成仍由 macOS 版本提供。
 
 ## macOS 安装
 
