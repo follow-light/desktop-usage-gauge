@@ -1,0 +1,15 @@
+.build/
+.swiftpm/
+dist/
+.DS_Store
+*.xcodeproj/
+xcuserdata/
+
+# Local Codex, Reclaude and gauge data. These files can contain private usage metadata.
+/.codex/
+/.rec/
+/.claude/
+/config.json
+/history.json
+*.jsonl
+*.log
