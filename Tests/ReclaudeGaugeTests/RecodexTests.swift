@@ -36,6 +36,15 @@ final class RecodexTests: XCTestCase {
         try XCTUnwrap(RecodexSource.parseEvent(Data(row.utf8)))
     }
 
+    func testFreshInstallNeverContactsRelayUntilSelected() throws {
+        let suite = "Gauge-Provider-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertNotEqual(UsageProvider.initial(defaults: defaults), .cockpit)
+        defaults.set(UsageProvider.cockpit.rawValue, forKey: "usageProvider")
+        XCTAssertEqual(UsageProvider.initial(defaults: defaults), .cockpit)
+    }
+
     func testWeeklyOnlyInEitherSlotAndActualWindowSizes() throws {
         for row in [event(week), event("null", second: week)] {
             let report = try parse(row)
@@ -66,7 +75,7 @@ final class RecodexTests: XCTestCase {
         let source = RecodexSource(root: root)
         let partial = #"{"used_percent":null,"window_minutes":300}"#
         try write([event(short, second: week), event(partial, second: week, offset: 30)])
-        let report = try await source.read()
+        let report = try await source.read(at: now)
         XCTAssertEqual(report.at, now.addingTimeInterval(30))
         XCTAssertEqual(report.limits.map(\.minutes), [10080])
         XCTAssertEqual(try parse(event(week, second: "{}")).limits.map(\.minutes), [10080])
@@ -82,9 +91,19 @@ final class RecodexTests: XCTestCase {
         let second = try write([event(week, offset: 60)], file: "newer")
         try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: first.path)
         try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: second.path)
-        let newest = try await source.read()
+        let newest = try await source.read(at: now)
         XCTAssertEqual(newest.at, now.addingTimeInterval(60))
         XCTAssertEqual(newest.limits.map(\.minutes), [10080])
+    }
+
+    func testAtomicReplacementWithSameDateAndLengthInvalidatesCachedQuota() async throws {
+        let source = RecodexSource(root: root)
+        for percent in [64, 79] {
+            let url = try write([event(short.replacingOccurrences(of: ":64,", with: ":\(percent),"))])
+            try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
+            let result = try await source.read(at: now)
+            XCTAssertEqual(result.limits.first?.used, Double(percent) / 100)
+        }
     }
 
     func testRoundedPercentagesAddUp() {
@@ -105,24 +124,24 @@ final class RecodexTests: XCTestCase {
         let window = UsageWindow(used: 0.26, resetsAt: at.addingTimeInterval(85), length: 100)
 
         XCTAssertEqual(window.tone(at: at), .tight)
-        XCTAssertEqual(window.color(at: at), Tone.heat(0.26))
+        XCTAssertEqual(window.color, Tone.heat(0.26))
     }
 
     func testReaderIsolatesProvidersChoosesNewestEventAndHandlesPartialWrites() async throws {
         let source = RecodexSource(root: root)
         let relayFile = try write([event(short, offset: 120)], provider: "codex_local_access", file: "relay")
-        let relay = try await source.read()
+        let relay = try await source.read(at: now)
         XCTAssertEqual(relay.limits.map(\.minutes), [300])
         try FileManager.default.removeItem(at: relayFile)
         try write([event(week, offset: 42), event(short, id: "other"), "{\"type\":"], file: "new")
         try write([event(short)], file: "old")
-        let first = try await source.read()
+        let first = try await source.read(at: now)
         XCTAssertEqual(first.at, now.addingTimeInterval(42))
         XCTAssertEqual(first.limits.map(\.minutes), [10080])
-        let cached = try await source.read()
+        let cached = try await source.read(at: now)
         XCTAssertEqual(cached, first)
         try write([event(short, second: week, offset: 64)], file: "old")
-        let updated = try await source.read()
+        let updated = try await source.read(at: now)
         XCTAssertEqual(updated.limits.map(\.minutes), [300, 10080])
     }
 
@@ -130,7 +149,7 @@ final class RecodexTests: XCTestCase {
         let source = RecodexSource(root: root)
         try write([event(week, offset: 12)], provider: "custom_relay", file: "custom")
 
-        let report = try await source.read()
+        let report = try await source.read(at: now)
 
         XCTAssertEqual(report.at, now.addingTimeInterval(12))
         XCTAssertEqual(report.limits.map(\.minutes), [10080])
@@ -141,7 +160,7 @@ final class RecodexTests: XCTestCase {
         try write([event(week, offset: 10)], provider: "recodex", file: "with-reset")
         try write([event(noReset, offset: 20)], provider: "codex_local_access", file: "without-reset")
 
-        let report = try await source.read()
+        let report = try await source.read(at: now)
 
         XCTAssertEqual(report.provider, "recodex")
         XCTAssertEqual(report.at, now.addingTimeInterval(10))
@@ -153,7 +172,7 @@ final class RecodexTests: XCTestCase {
         let source = RecodexSource(root: root)
         try write([event(noReset, offset: 12)], provider: "custom_relay", file: "usage-only")
 
-        let report = try await source.read()
+        let report = try await source.read(at: now)
 
         XCTAssertEqual(report.provider, "custom_relay")
         XCTAssertEqual(report.limits.first?.used, 0.125)
@@ -175,14 +194,14 @@ final class RecodexTests: XCTestCase {
     func testSplitEventAndSameSessionResetRecovery() async throws {
         let source = RecodexSource(root: root)
         try write([event(week), event(noReset, offset: 5), String(repeating: "x", count: 65420)])
-        let recovered = try await source.read()
+        let recovered = try await source.read(at: now)
         XCTAssertEqual(recovered.at, now.addingTimeInterval(5))
         XCTAssertEqual(recovered.limits[0].reset, Date(timeIntervalSince1970: 1798400000))
         for earlier in [event(week, offset: -1801), event(week, plan: "different"), event(week, second: short),
                         event(week.replacingOccurrences(of: "12.5", with: "1")),
                         event(week.replacingOccurrences(of: "1798400000", with: "1797840000"))] {
             try write([earlier, event(noReset)])
-            let reading = try await source.read()
+            let reading = try await source.read(at: now)
             XCTAssertNil(reading.limits[0].reset)
             XCTAssertEqual(reading.limits.map(\.minutes), [10080])
         }
@@ -254,5 +273,57 @@ final class RecodexTests: XCTestCase {
         await store.refreshTask?.value
         XCTAssertEqual(store.session.used, 0.38)
         XCTAssertEqual(store.provider, .reclaude)
+    }
+
+    func testExpiredProviderDoesNotHideUsableQuotaFromAnotherProvider() async throws {
+        let source = RecodexSource(root: root)
+        try write([event(short)], provider: "old", file: "one")
+        try write([event(noReset, offset: 10)], provider: "new", file: "two")
+        let first = try await source.read(at: now)
+        XCTAssertEqual(first.provider, "old")
+        let second = try await source.read(at: now.addingTimeInterval(2400))
+        XCTAssertEqual(second.provider, "new")
+        let expired = short.replacingOccurrences(of: "1797842400", with: "1797840100")
+        try write([event(expired, offset: 80)], provider: "third", file: "three")
+        let latest = try await source.read(at: now.addingTimeInterval(2400))
+        XCTAssertEqual(latest.provider, "new")
+    }
+
+    func testCleanDirectorySkipsRescansUntilFallbackOrManualRefresh() async throws {
+        for index in 0..<64 {
+            try write([event(week, offset: Double(index))], file: String(index))
+        }
+        let source = RecodexSource(root: root)
+        let expected = try await source.read(at: now, background: true)
+        for tick in 1...11 {
+            let cached = try await source.read(at: now.addingTimeInterval(Double(tick * 5)), background: true)
+            XCTAssertEqual(cached, expected)
+        }
+        let count = await source.scanCount
+        XCTAssertEqual(count, 1)
+        _ = try await source.read(at: now.addingTimeInterval(60), background: true)
+        let fallback = await source.scanCount
+        XCTAssertEqual(fallback, 2)
+        try write([event(short, offset: 70)], file: "last")
+        let manual = try await source.read(at: now.addingTimeInterval(70))
+        XCTAssertEqual(manual.at, now.addingTimeInterval(70))
+        let afterManual = await source.scanCount
+        XCTAssertEqual(afterManual, 3)
+    }
+
+    func testDirectoryChangeInvalidatesCachedReportsBeforeFallback() async throws {
+        let nested = root.appendingPathComponent("2026/12/23")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try write([event(week)], file: "a")
+        let source = RecodexSource(root: root)
+        _ = try await source.read(at: now, background: true)
+        let file = try write([event(short, offset: 15)], file: "b")
+        try FileManager.default.moveItem(at: file, to: nested.appendingPathComponent(file.lastPathComponent))
+        for _ in 0..<40 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+            let refreshed = try await source.read(at: now.addingTimeInterval(15), background: true)
+            if refreshed.at == now.addingTimeInterval(15) { return }
+        }
+        XCTFail("Missed an update in a nested session directory")
     }
 }

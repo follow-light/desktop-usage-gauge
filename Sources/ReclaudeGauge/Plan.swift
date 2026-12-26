@@ -12,14 +12,16 @@ struct WorkPlan: Equatable {
     /// days: "1-5", "1,3,5", "1-3,6"; hours: "10-19".
     init?(days: String, hours: String) {
         var set = Set<Int>()
-        for part in days.split(separator: ",") {
-            let ends = part.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-            guard let a = ends.first, let b = ends.last, ends.count <= 2,
+        for part in days.split(separator: ",", omittingEmptySubsequences: false) {
+            let fields = part.split(separator: "-", omittingEmptySubsequences: false)
+            let ends = fields.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard let a = ends.first, let b = ends.last, ends.count == fields.count, ends.count <= 2,
                   (1...7).contains(a), (1...7).contains(b), a <= b else { return nil }
             set.formUnion(a...b)
         }
-        let h = hours.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-        guard !set.isEmpty, h.count == 2, (0...23).contains(h[0]), (0...24).contains(h[1]), h[0] != h[1] else { return nil }
+        let fields = hours.split(separator: "-", omittingEmptySubsequences: false)
+        let h = fields.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard !set.isEmpty, fields.count == 2, h.count == 2, (0...23).contains(h[0]), (0...24).contains(h[1]), h[0] != h[1] else { return nil }
         self.days = set
         self.from = h[0]
         self.to = h[1]

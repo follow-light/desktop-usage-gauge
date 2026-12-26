@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ServiceManagement
+import Combine
 
 @main
 struct Main {
@@ -19,31 +20,26 @@ struct Main {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let store = UsageStore(provider: .initial())
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private lazy var store = UsageStore(provider: .initial())
     private var statusItem: NSStatusItem!
     private var widget: WidgetController?
 
-    private var widgetSize: WidgetSize = WidgetSize(rawValue: UserDefaults.standard.string(forKey: "widgetSize") ?? "") ?? .small {
-        didSet {
-            UserDefaults.standard.set(widgetSize.rawValue, forKey: "widgetSize")
-            showWidget()
-        }
-    }
-
-    private var skin: Skin = Skin.current {
-        didSet {
-            Skin.current = skin
-            UserDefaults.standard.set(skin.rawValue, forKey: "skin")
-            showWidget()
-        }
-    }
+    private lazy var appearance = WidgetAppearance()
+    private var gallery: NSWindow?
+    private var statusUpdates: AnyCancellable?
+    private lazy var showMenuValue = UserDefaults.standard.bool(forKey: "menuValue")
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--snapshot") {
             let dir = i + 1 < args.count ? args[i + 1] : "snapshots"
-            Snapshot.render(to: URL(fileURLWithPath: dir))
+            do {
+                try Snapshot.render(to: URL(fileURLWithPath: dir))
+            } catch {
+                fputs("快照导出失败 \(error)\n", stderr)
+                exit(EXIT_FAILURE)
+            }
             NSApp.terminate(nil)
             return
         }
@@ -53,14 +49,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     let report = try await RecodexSource().read()
                     let now = Date()
-                    print("Codex · \(report.plan ?? "Codex") · 采样 \(Fmt.dayClock(report.at, now: now))")
+                    let title = report.plan.map { "Codex · " + $0 } ?? "Codex"
+                    print("\(title) · 采样 \(Fmt.dayClock(report.at, now: now))")
                     let limits = report.active(at: now)
                     if limits.isEmpty { print("窗口已结束，等待新用量") }
                     for limit in limits {
-                        let reset = limit.reset.map { Fmt.dayClock($0, now: now) } ?? "未提供重置时间"
+                        let reset = limit.reset.map { Fmt.resetTime($0, now: now) } ?? "未提供重置时间"
                         print("\(limit.minutes) min", Fmt.pct(limit.used), reset)
                     }
                 } catch { print((error as? SourceError)?.message ?? error.localizedDescription) }
+                NSApp.terminate(nil)
+            }
+            return
+        }
+        if args.contains("--parse-relay") {
+            Task {
+                do {
+                    let report = try await RelaySource().read(id: RelaySource.automaticID)
+                    print("当前中转 · \(report.choice.title)")
+                    print("\(report.balanceTitle) · \(report.money(report.balance))")
+                    print("\(report.todayTitle) · \(report.money(report.todayCost))")
+                    print("\(report.yesterdayTitle) · \(report.money(report.yesterdayCost))")
+                } catch { print((error as? SourceError)?.message ?? (error as? RelayHTTPError)?.errorDescription ?? "中转连接失败") }
                 NSApp.terminate(nil)
             }
             return
@@ -76,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var rows = [("5h", r.session), ("7d", r.weekly)]
                 rows += r.models.map { ($0.name, $0.window) }
                 for (name, w) in rows {
-                    print(name, Fmt.pct(w.used), w.resetsAt.map { Fmt.dayClock(UsageStore.toMinute($0), now: Date()) } ?? "idle")
+                    print(name, Fmt.pct(w.used), w.resetsAt.map { Fmt.resetTime($0, now: Date()) } ?? "idle")
                 }
             } catch { print("parse failed:", (error as? SourceError)?.message ?? "\(error)") }
             NSApp.terminate(nil)
@@ -92,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         do {
                             let (w, _) = try await ExternalSource.read(m)
                             print(m.name, "·", m.window, "·", Fmt.pct(w.used), "·",
-                                  w.resetsAt.map { Fmt.dayClock(UsageStore.toMinute($0), now: Date()) } ?? "未开窗")
+                                  w.resetsAt.map { Fmt.resetTime($0, now: Date()) } ?? (w.used == 0 ? "未开窗" : "重置时间未知"))
                         } catch {
                             print(m.name, "· 失败：", (error as? SourceError)?.message ?? "\(error)")
                         }
@@ -109,6 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.apply(Scenario(rawValue: name) ?? .tight)
         }
 
+        if args.contains("--relay") { store.selectRelay(RelaySource.automaticID) }
+
         store.start()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
@@ -119,7 +131,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.action = #selector(showMenu)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        showWidget()
+        widget = WidgetController(store: store, appearance: appearance,
+                                  menu: { [weak self] in self?.makeMenu() },
+                                  sourceMenu: { [weak self] in self?.sourceMenu().popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) })
+        statusUpdates = store.objectWillChange
+            .debounce(for: .milliseconds(40), scheduler: RunLoop.main)
+            .sink { [weak self] in self?.updateStatus() }
+        updateStatus()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let widget { widget.close(); store.stop() }
     }
 
     /// Only one instrument on screen: the newest launch wins and asks every other copy to quit —
@@ -128,23 +150,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let me = ProcessInfo.processInfo.processIdentifier
         for app in NSWorkspace.shared.runningApplications where app.processIdentifier != me {
             // Includes the pre-rename build (ClaudeMeter), which would otherwise draw a second dial.
-            let isMeter = ["local.reclaude-gauge", "local.claudemeter"].contains(app.bundleIdentifier ?? "")
-                || ["ReclaudeGauge", "ClaudeMeter"].contains(app.executableURL?.lastPathComponent ?? "")
+            let isMeter = app.bundleIdentifier.map { ["local.reclaude-gauge", "local.claudemeter"].contains($0) }
+                ?? ["ReclaudeGauge", "ClaudeMeter"].contains(app.executableURL?.lastPathComponent ?? "")
             guard isMeter else { continue }
             if !app.terminate() { kill(app.processIdentifier, SIGTERM) }
         }
     }
 
-    /// The instrument is the app: the menu bar icon only carries the menu.
-    private func showWidget() {
-        guard statusItem != nil else { return }
-        widget?.close()
-        widget = WidgetController(store: store, size: widgetSize)
+    private func updateStatus() {
+        guard let button = statusItem?.button else { return }
+        let visible = showMenuValue || widget?.isVisible == false
+        let text = visible ? " " + store.menuValue : ""
+        if button.title != text {
+            statusItem.length = visible ? NSStatusItem.variableLength : NSStatusItem.squareLength
+            button.imagePosition = visible ? .imageLeading : .imageOnly
+            button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            button.title = text
+        }
+        let help = store.helpText
+        if button.toolTip != help { button.toolTip = help }
     }
 
-    // MARK: Status item
-
     @objc private func showMenu() {
+        guard let button = statusItem.button else { return }
+        makeMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    private func sourceMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(.sectionHeader(title: "用量来源"))
         for provider in UsageProvider.allCases {
@@ -152,6 +184,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.representedObject = provider.rawValue
             item.target = self
             item.state = store.scenario == nil && store.provider == provider ? .on : .off
+            menu.addItem(item)
+        }
+        let automatic = RelayChoice(id: RelaySource.automaticID, title: "自动跟随当前 Codex")
+        let selectedRelay = store.relayChoiceID ?? RelaySource.automaticID
+        menu.addItem(submenu("中转账户", ([automatic] + store.relayChoices).map {
+            ($0.title, $0.id, $0.id == selectedRelay)
+        }, action: #selector(pickRelay(_:))))
+        return menu
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = sourceMenu()
+        func command(_ title: String, _ action: Selector, key: String = "", on: Bool = false) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.state = on ? .on : .off
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -162,9 +210,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let info = [store.sourceTitle, store.account ?? store.planName,
                         store.lastSync.map { "同步于 " + Fmt.dayClock($0, now: store.now) }]
             menu.addItem(.sectionHeader(title: info.compactMap { $0 }.joined(separator: " · ")))
-            if store.hasReading {
+            if store.isRelay, let relay = store.relay {
+                detail("\(relay.balanceTitle)   \(relay.money(relay.balance))")
+                detail("\(relay.todayTitle)   \(relay.money(relay.todayCost))")
+                detail("\(relay.yesterdayTitle)   \(relay.money(relay.yesterdayCost))")
+                if relay.unit.isEmpty { detail("服务商未说明金额单位") }
+                if let tokens = relay.todayTokens { detail("今日 Token   \(String(format: "%.0f", tokens))") }
+                if let requests = relay.todayRequests { detail("今日请求   \(String(format: "%.0f", requests))") }
+            } else if store.hasReading {
                 for w in store.hasSecondary ? [store.session, store.weekly] : [store.session] {
-                    let reset = w.idle ? "" : " · \(Fmt.dayClock(w.resetsAt, now: store.now)) 重置"
+                    let reset = w.idle ? "" : " · \(Fmt.resetTime(w.resetsAt, now: store.now)) 重置"
                     detail("\(Fmt.tag(w))   已用 \(Fmt.pct(w.used)) · 剩余 \(Fmt.remainingPct(used: w.used))\(reset)")
                 }
             }
@@ -172,16 +227,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let note = store.note {
             detail(note)
         }
-        if store.scenario == nil {
-            let item = NSMenuItem(title: "立即刷新", action: #selector(refreshNow), keyEquivalent: "r")
-            item.target = self
-            menu.addItem(item)
-        }
+        if store.scenario == nil { command("立即刷新", #selector(refreshNow), key: "r") }
+        if store.hasReading { command("复制用量摘要", #selector(copySummary), key: "c") }
         menu.addItem(.separator())
-        menu.addItem(submenu("仪表大小", WidgetSize.allCases.map { ($0.title, $0.rawValue, $0 == widgetSize) },
-                             action: #selector(pickSize(_:))))
-        menu.addItem(submenu("皮肤", Skin.allCases.map { ($0.title, $0.rawValue, $0 == skin) },
+        command("皮肤图库…", #selector(showGallery), key: "g")
+        menu.addItem(submenu("快速换肤", Skin.allCases.map { ($0.title, $0.rawValue, $0 == appearance.skin) },
                              action: #selector(pickSkin(_:))))
+        menu.addItem(submenu("仪表大小", WidgetSize.allCases.map { ($0.title, $0.rawValue, $0 == appearance.size) },
+                             action: #selector(pickSize(_:))))
+        command("减少动效", #selector(toggleQuiet), on: appearance.quiet)
+        command("菜单栏显示读数", #selector(toggleMenuValue), on: showMenuValue)
+        command(widget?.isVisible == true ? "隐藏桌面仪表" : "显示桌面仪表", #selector(toggleWidget))
+        command("移回主屏右上角", #selector(resetPosition))
         // Demo data only comes from `--demo`; the menu just offers the way back.
         if let sc = store.scenario {
             let item = NSMenuItem(title: "演示中（\(sc.title)）· 回到实时数据", action: #selector(pickScenario(_:)), keyEquivalent: "")
@@ -204,8 +261,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
-        guard let button = statusItem.button else { return }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        return menu
+    }
+
+    @objc private func copySummary() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(store.summary, forType: .string)
+    }
+
+    @objc private func toggleQuiet() { appearance.quiet.toggle() }
+
+    @objc private func toggleMenuValue() {
+        showMenuValue.toggle()
+        UserDefaults.standard.set(showMenuValue, forKey: "menuValue")
+        updateStatus()
+    }
+
+    @objc private func toggleWidget() {
+        widget?.setVisible(widget?.isVisible != true)
+        updateStatus()
+    }
+
+    @objc private func resetPosition() {
+        widget?.resetPosition()
+        updateStatus()
+    }
+
+    @objc private func showGallery() {
+        if gallery?.isVisible != true && gallery?.isMiniaturized != true {
+            let reading: PreviewReading = store.isRelay ? .relay : store.singleLimit ? .single
+                : store.models.isEmpty ? .dual : .detailed
+            let controller = NSHostingController(rootView: SkinGallery(appearance: appearance, reading: reading))
+            let window = NSWindow(contentViewController: controller)
+            window.setContentSize(controller.view.fittingSize)
+            window.title = "Reclaude Gauge"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            gallery = window
+        }
+        NSApp.activate()
+        if gallery?.isMiniaturized == true { gallery?.deminiaturize(nil) }
+        gallery?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Drop the 11 previews and fixture stores as soon as the gallery closes.
+        if let window = notification.object as? NSWindow, window === gallery { gallery = nil }
     }
 
     @objc private func pickScenario(_ sender: NSMenuItem) {
@@ -233,14 +336,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pickSkin(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let s = Skin(rawValue: raw) { skin = s }
+        if let raw = sender.representedObject as? String, let s = Skin(rawValue: raw) { appearance.skin = s }
     }
 
     @objc private func pickSize(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let s = WidgetSize(rawValue: raw) { widgetSize = s }
+        if let raw = sender.representedObject as? String, let s = WidgetSize(rawValue: raw) { widget?.resize(to: s) }
     }
 
-    @objc private func refreshNow() { store.refresh() }
+    @objc private func pickRelay(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String { store.selectRelay(id) }
+    }
+
+    @objc private func refreshNow() { store.refresh(forceRelay: true, forceScan: true) }
 
     /// Edits are picked up within a few seconds of saving; no restart needed.
     @objc private func openConfig() {

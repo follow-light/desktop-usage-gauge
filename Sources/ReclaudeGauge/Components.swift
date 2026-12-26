@@ -6,15 +6,17 @@ import AppKit
 enum Fmt {
     /// 2h08 / 38m — a duration that can't be read as a clock time
     static func left(_ t: TimeInterval) -> String {
-        let m = Int(t.rounded(.up)) / 60
+        guard t > 0, t.isFinite else { return "0m" }
+        if t < 60 { return "<1m" }
+        let m = Int(ceil(t / 60))
         return m >= 60 ? String(format: "%dh%02d", m / 60, m % 60) : "\(m)m"
     }
 
     /// 3d 5h / 19h 20m
     static func span(_ t: TimeInterval) -> String {
-        let m = Int(t) / 60
-        let d = m / 1440, h = (m / 60) % 24, mm = m % 60
-        return d > 0 ? "\(d)d \(h)h" : "\(h)h \(mm)m"
+        guard t >= 86400 else { return left(t) }
+        let m = Int(t / 60)
+        return "\(m / 1440)d \((m / 60) % 24)h"
     }
 
     private static func roundedPercent(_ v: Double) -> Int { Int((v * 100).rounded()) }
@@ -36,12 +38,15 @@ enum Fmt {
 
     private static let clockF: DateFormatter = {
         let f = DateFormatter()
+        f.timeZone = .autoupdatingCurrent
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm"
         return f
     }()
 
     private static let weekdayF: DateFormatter = {
         let f = DateFormatter()
+        f.timeZone = .autoupdatingCurrent
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "EEE"
         return f
@@ -50,13 +55,21 @@ enum Fmt {
     /// 16:30
     static func clock(_ d: Date) -> String { clockF.string(from: d) }
 
+    /// A service may report 16:29:59.999 for a 16:30 reset. Only the label rounds
+    /// up to the next second. The countdown and history use the original instant.
+    static func resetTime(_ date: Date, now: Date? = nil) -> String {
+        let label = Date(timeIntervalSinceReferenceDate: ceil(date.timeIntervalSinceReferenceDate))
+        return now.map { dayClock(label, now: $0) } ?? clock(label)
+    }
+
     /// 今天 16:30 / 明天 09:00 / 周四 09:00
     static func dayClock(_ d: Date, now: Date) -> String {
         let cal = Calendar.current
         let day: String
         if cal.isDate(d, inSameDayAs: now) { day = "今天" }
         else if let t = cal.date(byAdding: .day, value: 1, to: now), cal.isDate(d, inSameDayAs: t) { day = "明天" }
-        else if d.timeIntervalSince(now) > 6 * 86400 {
+        else if let t = cal.date(byAdding: .day, value: -1, to: now), cal.isDate(d, inSameDayAs: t) { day = "昨天" }
+        else if abs(d.timeIntervalSince(now)) > 6 * 86400 {
             let c = cal.dateComponents([.month, .day], from: d)   // a weekday alone would be ambiguous
             day = "\(c.month ?? 0)-\(c.day ?? 0)"
         }
@@ -65,10 +78,7 @@ enum Fmt {
     }
 }
 
-// MARK: - Cells
-//
-// The track *is* the window: left edge = it opened, right edge = it resets, one cell per hour (or day).
-// Fill = quota used. Needle = now. Hatched tail = the stretch you'd spend locked out at this pace.
+// MARK: - Segmented tracks
 
 struct Cells: Shape {
     var count: Int
@@ -152,10 +162,16 @@ struct RingNeedle: View {
 
 // MARK: - Surfaces
 
+private struct QuietGaugeKey: EnvironmentKey { static let defaultValue = false }
 private struct SnapshotModeKey: EnvironmentKey { static let defaultValue = false }
 
 extension EnvironmentValues {
-    /// ImageRenderer can't draw NSVisualEffectView; swap in a solid fill when snapshotting.
+    var quietGauge: Bool {
+        get { self[QuietGaugeKey.self] }
+        set { self[QuietGaugeKey.self] = newValue }
+    }
+
+    /// Render final readings immediately, without sweep or value animations.
     var snapshotMode: Bool {
         get { self[SnapshotModeKey.self] }
         set { self[SnapshotModeKey.self] = newValue }
@@ -189,8 +205,7 @@ struct HoverArea: NSViewRepresentable {
 }
 
 extension View {
-    /// Not a fresh reading: drain the colour from the usage. Countdown and reset clock stay crisp —
-    /// a reset time doesn't go out of date.
+    /// The entire face is desaturated for stale readings. Text also names the state.
     /// The filter only exists while stale: a filter renders the whole view offscreen, and scaled
     /// that way text goes soft.
     @ViewBuilder func stale(_ on: Bool) -> some View {

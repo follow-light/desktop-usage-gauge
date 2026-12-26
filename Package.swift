@@ -5,7 +5,8 @@ let package = Package(
     name: "ReclaudeGauge",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "ReclaudeGauge", path: "Sources/ReclaudeGauge"),
+        .executableTarget(name: "ReclaudeGauge", path: "Sources/ReclaudeGauge",
+                          resources: [.process("Artwork")]),
         .testTarget(name: "ReclaudeGaugeTests", dependencies: ["ReclaudeGauge"])
     ]
 )

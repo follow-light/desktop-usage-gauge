@@ -1,18 +1,19 @@
 import Foundation
 
 enum UsageProvider: String, CaseIterable {
-    case recodex, reclaude
+    case recodex, reclaude, cockpit
 
     /// The raw value remains `recodex` for existing UserDefaults and history files.
     /// The displayed name follows the official Codex client supported by this source.
-    var title: String { self == .recodex ? "Codex" : "Reclaude" }
-    var other: Self { self == .recodex ? .reclaude : .recodex }
-    var directory: URL { self == .recodex ? RecodexSource.directory : ReclaudeSource.root }
+    var title: String { self == .cockpit ? "中转（Cockpit）" : self == .recodex ? "Codex" : "Reclaude" }
+    var directory: URL { self == .cockpit ? RelaySource.directory : self == .recodex ? RecodexSource.directory : ReclaudeSource.root }
 
     static func initial(defaults: UserDefaults = .standard) -> Self {
         if let value = defaults.string(forKey: "usageProvider"), let saved = Self(rawValue: value) {
             return saved
         }
+        // A fresh installation stays local until the user selects a relay.
+        // Finding an API key on disk is not a request to check its balance.
         // Preserve existing custom metrics. The Codex client writes sessions locally.
         let fm = FileManager.default
         let installed = fm.fileExists(atPath: RecodexSource.directory.path)
@@ -43,8 +44,6 @@ struct RecodexReport: Equatable {
         self.provider = provider
     }
 
-    var resetCount: Int { limits.count { $0.reset != nil } }
-
     func active(at now: Date) -> [Limit] {
         limits.filter { ($0.reset ?? .distantFuture) > now }
     }
@@ -74,6 +73,7 @@ actor RecodexSource {
     }
 
     private struct CachedFile {
+        let identity: NSObject?
         let modified: Date
         let size: Int
         let report: RecodexReport?
@@ -81,13 +81,38 @@ actor RecodexSource {
 
     private let root: URL
     private var cache: [URL: CachedFile] = [:]
+    private var reports: [String: RecodexReport] = [:]
+    private var changes: SessionChanges?
+    private var lastScan = Date.distantPast
+    private(set) var scanCount = 0
 
     init(root: URL = RecodexSource.directory) {
         self.root = root
     }
 
-    func read() throws -> RecodexReport {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+    /// Interactive reads always rescan. Background reads can reuse a clean index.
+    /// Keep a bounded fallback for missed filesystem events and unsupported volumes.
+    func read(at now: Date = Date(), background: Bool = false) throws -> RecodexReport {
+        try Task.checkCancellation()
+        if background && changes == nil { changes = SessionChanges(root: root) }
+        let dirty = changes?.takeChange() ?? true
+        let age = now.timeIntervalSince(lastScan)
+        if !background || dirty || age < 0 || age >= 60 {
+            do {
+                try scan()
+                lastScan = now
+            } catch {
+                lastScan = .distantPast
+                throw error
+            }
+        }
+        return try Self.bestReport(in: Array(reports.values), at: now)
+    }
+
+    private func scan() throws {
+        scanCount += 1
+        let keys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
+                                      .fileResourceIdentifierKey]
         guard let items = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
             throw SourceError.source("找不到 Codex 会话目录，请先完成一次 Codex 请求")
@@ -103,8 +128,10 @@ actor RecodexSource {
             try Task.checkCancellation()
             guard let attrs = try? url.resourceValues(forKeys: resourceKeys), attrs.isRegularFile == true,
                   let modified = attrs.contentModificationDate, let size = attrs.fileSize else { continue }
+            // An atomic replacement can preserve both the file's length and date.
+            let identity = attrs.fileResourceIdentifier as? NSObject
             let report: RecodexReport?
-            if let cached = cache[url], cached.modified == modified, cached.size == size {
+            if let cached = cache[url], cached.identity == identity, cached.modified == modified, cached.size == size {
                 report = cached.report
             } else {
                 guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
@@ -113,7 +140,7 @@ actor RecodexSource {
                 catch is CancellationError { throw CancellationError() }
                 catch { continue }  // A rotating file must not hide another valid session.
             }
-            nextCache[url] = CachedFile(modified: modified, size: size, report: report)
+            nextCache[url] = CachedFile(identity: identity, modified: modified, size: size, report: report)
             if let report {
                 let key = report.provider ?? ""
                 if report.at > (reportsByProvider[key]?.at ?? .distantPast) {
@@ -122,19 +149,23 @@ actor RecodexSource {
             }
         }
         cache = nextCache
-        guard !reportsByProvider.isEmpty else { throw SourceError.source("暂无 Codex 额度，请先发送一条消息") }
+        reports = reportsByProvider
+    }
 
-        // Events without a reset are still useful, but they cannot identify the
-        // active server-side window. Prefer a provider with at least one future
-        // reset, then fall back to the newest event when no provider is reliable.
-        let reports = Array(reportsByProvider.values)
-        let reliable = reports.filter { report in
-            report.limits.contains { limit in
-                guard let reset = limit.reset else { return false }
-                return reset > report.at
-            }
+    static func bestReport(in reports: [RecodexReport], at now: Date) throws -> RecodexReport {
+        // Resolve this on every check, even when the files did not change: an old
+        // provider with an expired reset must not mask another usable provider.
+        func priority(_ report: RecodexReport) -> Int {
+            if report.limits.contains(where: { ($0.reset ?? .distantPast) > max(now, report.at) }) { return 2 }
+            return report.active(at: now).isEmpty ? 0 : 1
         }
-        return (reliable.isEmpty ? reports : reliable).max { $0.at < $1.at }!
+        guard let result = reports.max(by: {
+            let left = priority($0), right = priority($1)
+            if left != right { return left < right }
+            if $0.at != $1.at { return $0.at < $1.at }
+            return ($0.provider ?? "") < ($1.provider ?? "")
+        }) else { throw SourceError.source("暂无 Codex 额度，请先发送一条消息") }
+        return result
     }
 
     private struct Metadata: Decodable {
@@ -155,8 +186,11 @@ actor RecodexSource {
         var header = Data()
         while header.count < 1024 * 1024 {
             guard let block = try handle.read(upToCount: 32 * 1024), !block.isEmpty else { return nil }
-            header.append(block.prefix { $0 != 10 })
-            if block.contains(10) { break }
+            if let newline = block.firstIndex(of: 10) {
+                header.append(block[..<newline])
+                break
+            }
+            header.append(block)
         }
         // The directory is Codex's own session store. `model_provider` is deliberately
         // not used as a whitelist because relays and custom providers can use any ID.

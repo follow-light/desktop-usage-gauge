@@ -49,36 +49,14 @@ else
 fi
 [ -f "$SRC/Package.swift" ] && [ -x "$SRC/scripts/bundle.sh" ] || fail "找不到仪表源码：$SRC"
 
-# 3. Build the .app
-step "编译（首次约 1 分钟）"
-"$SRC/scripts/bundle.sh" >/dev/null
-BUILT="$SRC/dist/ReclaudeGauge.app"
-[ -d "$BUILT" ] || fail "编译失败：没有生成 $BUILT"
-
-# 4. Install: /Applications if writable, else ~/Applications (no sudo)
+# 3. Build and verify on the destination volume. Only the launched application
+# retires earlier instances. Installation never enumerates user sessions or keys.
 DEST_DIR=/Applications
-[ -w "$DEST_DIR" ] || { DEST_DIR="$HOME/Applications"; mkdir -p "$DEST_DIR"; }
+[ -w "$DEST_DIR" ] || DEST_DIR="$HOME/Applications"
 APP="$DEST_DIR/ReclaudeGauge.app"
-osascript -e 'tell application id "local.reclaude-gauge" to quit' >/dev/null 2>&1 || true
-pkill -x ReclaudeGauge >/dev/null 2>&1 || true
-step "安装到 $APP"
-rm -rf "$APP"
-# Move, not copy: a leftover dist/ copy shows up as a second app in Launchpad and Spotlight.
-mv "$BUILT" "$APP"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
-  -u "$BUILT" >/dev/null 2>&1 || true
-
-# 5. Check available sources without changing the saved selection.
-if [ -d "${CODEX_HOME:-$HOME/.codex}/sessions" ]; then
-  step "检查 ReCodex 用量"
-  "$APP/Contents/MacOS/ReclaudeGauge" --parse-recodex || true
-fi
-if [ -d "${RECLAUDE_HOME:-$HOME/.rec/claude}" ]; then
-  step "读取 reclaude 当前账号用量"
-  "$APP/Contents/MacOS/ReclaudeGauge" --parse-usage || true
-fi
+step "编译并安装到 $APP"
+"$SRC/scripts/bundle.sh" --install-to "$DEST_DIR" "$OPEN"
 if [ "$OPEN" = 1 ]; then
-  open "$APP"
-  step "已启动，点击仪表顶部或菜单栏图标可切换 ReCodex / Reclaude"
+  step "已启动，点顶部选择 Codex、Reclaude 或中转，右键可打开皮肤图库"
 fi
 echo "完成。卸载：rm -rf \"$APP\" \"$HOME/Library/Application Support/ReclaudeGauge\""
